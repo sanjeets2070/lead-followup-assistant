@@ -1,0 +1,7 @@
+{
+  "name": "lead-followup-assistant",
+  "version": "1.0.0",
+  "description": "n8n workflow that scores new enquiries, replies, alerts the owner and sends timed follow-ups (sample data only)",
+  "scripts": { "test": "node --test", "build": "node build_workflow.js" },
+  "license": "MIT"
+}
