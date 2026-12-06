@@ -1,0 +1,142 @@
+{
+  "name": "Lead follow-up assistant (demo)",
+  "nodes": [
+    {
+      "id": "b2c3d4e5-0001-4000-8000-000000000001",
+      "name": "New lead (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-intake",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "webhookId": "b2c3d4e5-1001-4000-8000-000000000001"
+    },
+    {
+      "id": "b2c3d4e5-0002-4000-8000-000000000002",
+      "name": "Score and draft",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        0
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Lead follow-up logic. Pure JavaScript, no dependencies. The same code runs in the n8n Code nodes\n// (see build_workflow.js) and in the tests (node --test). All sample data is fictional.\n\nconst CONFIG = {\n  businessName: \"Northwind Web Studio\",\n  ownerName: \"Asha\",\n  ownerEmail: \"owner@example.com\",\n  followUpDays: [2, 5, 9],          // days after the first enquiry\n  duplicateWindowDays: 30,\n  freeMail: [\"gmail.com\", \"yahoo.com\", \"outlook.com\", \"hotmail.com\", \"proton.me\", \"icloud.com\"],\n  spamWords: [\"backlinks\", \"seo services\", \"crypto\", \"casino\", \"guest post\", \"whatsapp group\", \"loan offer\"],\n  urgentWords: [\"urgent\", \"asap\", \"this week\", \"immediately\", \"tomorrow\", \"deadline\"],\n};\n\nconst DAY = 86400000;\nconst clean = (s) => String(s == null ? \"\" : s).trim();\nconst low = (s) => clean(s).toLowerCase();\nconst EMAIL_RE = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/;\n\nfunction validateLead(body) {\n  const b = body || {};\n  const lead = {\n    name: clean(b.name), email: low(b.email), phone: clean(b.phone), company: clean(b.company),\n    budget: Number(String(b.budget == null ? \"\" : b.budget).replace(/[^0-9.]/g, \"\")) || 0,\n    message: clean(b.message),\n  };\n  const errors = [];\n  if (!lead.name) errors.push(\"name is missing\");\n  if (!EMAIL_RE.test(lead.email)) errors.push(\"email is missing or invalid\");\n  return { ok: errors.length === 0, errors, lead };\n}\n\nfunction isSpam(lead, c) {\n  const t = low(lead.message + \" \" + lead.company);\n  return (c || CONFIG).spamWords.some((w) => t.includes(w));\n}\n\n// Returns { score, temperature, reasons }.\nfunction scoreLead(lead, c) {\n  const cfg = c || CONFIG;\n  let score = 0;\n  const reasons = [];\n  const add = (n, why) => { score += n; reasons.push(`${n > 0 ? \"+\" : \"\"}${n} ${why}`); };\n  if (lead.budget >= 50000) add(30, \"budget 50,000 or more\");\n  else if (lead.budget >= 20000) add(20, \"budget 20,000 or more\");\n  else if (lead.budget > 0) add(5, \"budget given\");\n  if (lead.phone) add(10, \"phone given\");\n  if (lead.company) add(5, \"company given\");\n  const domain = lead.email.split(\"@\")[1] || \"\";\n  if (domain && !cfg.freeMail.includes(domain)) add(10, \"business email address\");\n  if (cfg.urgentWords.some((w) => low(lead.message).includes(w))) add(25, \"message sounds urgent\");\n  if (lead.message.length >= 60) add(10, \"detailed message\");\n  const temperature = score >= 50 ? \"hot\" : score >= 25 ? \"warm\" : \"cold\";\n  return { score, temperature, reasons };\n}\n\nconst first = (lead) => lead.name.split(\" \")[0];\n\nfunction draftFirstReply(lead, temperature, c) {\n  const cfg = c || CONFIG;\n  const next = temperature === \"hot\"\n    ? \"Because your request looks time-sensitive, I will personally get back to you today.\"\n    : \"I will review it and reply within one working day.\";\n  return {\n    subject: `Thanks for getting in touch, ${first(lead)}`,\n    text: `Hi ${first(lead)},\\n\\nThanks for contacting ${cfg.businessName}. We have your message and will use it to prepare a useful reply. ${next}\\n\\nIf you have a deadline or example links, just reply to this email.\\n\\n${cfg.ownerName}\\n${cfg.businessName}`,\n  };\n}\n\nfunction draftFollowUp(lead, n, c) {\n  const cfg = c || CONFIG;\n  const bodies = [\n    \"I wanted to check that my last email reached you. If you can tell me your timeline and a rough budget, I can suggest a concrete next step.\",\n    \"Quick follow-up on your enquiry. If now is not the right time, tell me roughly when to check back and I will.\",\n    \"This is my last note on this. If you would still like to talk, reply with one line and I will pick it up straight away. Otherwise I will close the enquiry.\",\n  ];\n  const i = Math.min(Math.max(n, 1), bodies.length) - 1;\n  return {\n    subject: n >= 3 ? `Closing your enquiry, ${first(lead)}` : `Following up, ${first(lead)}`,\n    text: `Hi ${first(lead)},\\n\\n${bodies[i]}\\n\\n${cfg.ownerName}\\n${cfg.businessName}`,\n  };\n}\n\n// Handles one webhook body. `store` is persistent (n8n workflow static data).\n// body.event === \"replied\" marks a lead as replied so follow-ups stop.\nfunction processLead(body, store, nowISO, c) {\n  const cfg = c || CONFIG;\n  store.leads = store.leads || {};\n  const now = new Date(nowISO).getTime();\n  if (body && body.event === \"replied\") return { status: markReplied(store, body.email) ? \"marked_replied\" : \"not_found\", emails: [] };\n  const v = validateLead(body);\n  if (!v.ok) return { status: \"rejected\", errors: v.errors, emails: [] };\n  const lead = v.lead;\n  if (isSpam(lead, cfg)) return { status: \"spam\", emails: [] };\n  const existing = store.leads[lead.email];\n  if (existing && now - existing.created < cfg.duplicateWindowDays * DAY) return { status: \"duplicate\", emails: [] };\n  const s = scoreLead(lead, cfg);\n  store.leads[lead.email] = { lead, created: now, temperature: s.temperature, score: s.score, sent: 0, replied: false };\n  const reply = draftFirstReply(lead, s.temperature, cfg);\n  const tag = s.temperature.toUpperCase();\n  const alert = {\n    kind: \"owner\", to: cfg.ownerEmail,\n    subject: `[${tag}] New lead: ${lead.name}${lead.company ? \" (\" + lead.company + \")\" : \"\"}`,\n    text: `Score ${s.score} (${s.temperature}).\\n${s.reasons.join(\"\\n\")}\\n\\nName: ${lead.name}\\nEmail: ${lead.email}\\nPhone: ${lead.phone || \"-\"}\\nBudget: ${lead.budget || \"-\"}\\nMessage: ${lead.message || \"-\"}`,\n  };\n  return { status: \"ok\", temperature: s.temperature, score: s.score, emails: [{ kind: \"customer\", to: lead.email, ...reply }, alert] };\n}\n\nfunction markReplied(store, email) {\n  const rec = (store.leads || {})[low(email)];\n  if (!rec) return false;\n  rec.replied = true;\n  return true;\n}\n\n// Run once a day. Returns the follow-up emails that are due and records them as sent.\nfunction dueFollowUps(store, nowISO, c) {\n  const cfg = c || CONFIG;\n  const now = new Date(nowISO).getTime();\n  const out = [];\n  for (const rec of Object.values((store && store.leads) || {})) {\n    if (rec.replied || rec.sent >= cfg.followUpDays.length) continue;\n    if (now - rec.created >= cfg.followUpDays[rec.sent] * DAY) {\n      rec.sent += 1;\n      out.push({ kind: \"followup\", to: rec.lead.email, ...draftFollowUp(rec.lead, rec.sent, cfg) });\n    }\n  }\n  return out;\n}\n\nif (typeof module !== \"undefined\") module.exports = { CONFIG, validateLead, isSpam, scoreLead, draftFirstReply, draftFollowUp, processLead, markReplied, dueFollowUps };\n\n// ---- n8n glue ----\nconst store = $getWorkflowStaticData('global');   // leads are remembered here between runs\nconst result = processLead($input.first().json.body, store, new Date().toISOString());\nreturn result.emails.map((e) => ({ json: e }));\n"
+      }
+    },
+    {
+      "id": "b2c3d4e5-0003-4000-8000-000000000003",
+      "name": "Every morning",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        220
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "b2c3d4e5-0004-4000-8000-000000000004",
+      "name": "Find due follow-ups",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        220
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Lead follow-up logic. Pure JavaScript, no dependencies. The same code runs in the n8n Code nodes\n// (see build_workflow.js) and in the tests (node --test). All sample data is fictional.\n\nconst CONFIG = {\n  businessName: \"Northwind Web Studio\",\n  ownerName: \"Asha\",\n  ownerEmail: \"owner@example.com\",\n  followUpDays: [2, 5, 9],          // days after the first enquiry\n  duplicateWindowDays: 30,\n  freeMail: [\"gmail.com\", \"yahoo.com\", \"outlook.com\", \"hotmail.com\", \"proton.me\", \"icloud.com\"],\n  spamWords: [\"backlinks\", \"seo services\", \"crypto\", \"casino\", \"guest post\", \"whatsapp group\", \"loan offer\"],\n  urgentWords: [\"urgent\", \"asap\", \"this week\", \"immediately\", \"tomorrow\", \"deadline\"],\n};\n\nconst DAY = 86400000;\nconst clean = (s) => String(s == null ? \"\" : s).trim();\nconst low = (s) => clean(s).toLowerCase();\nconst EMAIL_RE = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/;\n\nfunction validateLead(body) {\n  const b = body || {};\n  const lead = {\n    name: clean(b.name), email: low(b.email), phone: clean(b.phone), company: clean(b.company),\n    budget: Number(String(b.budget == null ? \"\" : b.budget).replace(/[^0-9.]/g, \"\")) || 0,\n    message: clean(b.message),\n  };\n  const errors = [];\n  if (!lead.name) errors.push(\"name is missing\");\n  if (!EMAIL_RE.test(lead.email)) errors.push(\"email is missing or invalid\");\n  return { ok: errors.length === 0, errors, lead };\n}\n\nfunction isSpam(lead, c) {\n  const t = low(lead.message + \" \" + lead.company);\n  return (c || CONFIG).spamWords.some((w) => t.includes(w));\n}\n\n// Returns { score, temperature, reasons }.\nfunction scoreLead(lead, c) {\n  const cfg = c || CONFIG;\n  let score = 0;\n  const reasons = [];\n  const add = (n, why) => { score += n; reasons.push(`${n > 0 ? \"+\" : \"\"}${n} ${why}`); };\n  if (lead.budget >= 50000) add(30, \"budget 50,000 or more\");\n  else if (lead.budget >= 20000) add(20, \"budget 20,000 or more\");\n  else if (lead.budget > 0) add(5, \"budget given\");\n  if (lead.phone) add(10, \"phone given\");\n  if (lead.company) add(5, \"company given\");\n  const domain = lead.email.split(\"@\")[1] || \"\";\n  if (domain && !cfg.freeMail.includes(domain)) add(10, \"business email address\");\n  if (cfg.urgentWords.some((w) => low(lead.message).includes(w))) add(25, \"message sounds urgent\");\n  if (lead.message.length >= 60) add(10, \"detailed message\");\n  const temperature = score >= 50 ? \"hot\" : score >= 25 ? \"warm\" : \"cold\";\n  return { score, temperature, reasons };\n}\n\nconst first = (lead) => lead.name.split(\" \")[0];\n\nfunction draftFirstReply(lead, temperature, c) {\n  const cfg = c || CONFIG;\n  const next = temperature === \"hot\"\n    ? \"Because your request looks time-sensitive, I will personally get back to you today.\"\n    : \"I will review it and reply within one working day.\";\n  return {\n    subject: `Thanks for getting in touch, ${first(lead)}`,\n    text: `Hi ${first(lead)},\\n\\nThanks for contacting ${cfg.businessName}. We have your message and will use it to prepare a useful reply. ${next}\\n\\nIf you have a deadline or example links, just reply to this email.\\n\\n${cfg.ownerName}\\n${cfg.businessName}`,\n  };\n}\n\nfunction draftFollowUp(lead, n, c) {\n  const cfg = c || CONFIG;\n  const bodies = [\n    \"I wanted to check that my last email reached you. If you can tell me your timeline and a rough budget, I can suggest a concrete next step.\",\n    \"Quick follow-up on your enquiry. If now is not the right time, tell me roughly when to check back and I will.\",\n    \"This is my last note on this. If you would still like to talk, reply with one line and I will pick it up straight away. Otherwise I will close the enquiry.\",\n  ];\n  const i = Math.min(Math.max(n, 1), bodies.length) - 1;\n  return {\n    subject: n >= 3 ? `Closing your enquiry, ${first(lead)}` : `Following up, ${first(lead)}`,\n    text: `Hi ${first(lead)},\\n\\n${bodies[i]}\\n\\n${cfg.ownerName}\\n${cfg.businessName}`,\n  };\n}\n\n// Handles one webhook body. `store` is persistent (n8n workflow static data).\n// body.event === \"replied\" marks a lead as replied so follow-ups stop.\nfunction processLead(body, store, nowISO, c) {\n  const cfg = c || CONFIG;\n  store.leads = store.leads || {};\n  const now = new Date(nowISO).getTime();\n  if (body && body.event === \"replied\") return { status: markReplied(store, body.email) ? \"marked_replied\" : \"not_found\", emails: [] };\n  const v = validateLead(body);\n  if (!v.ok) return { status: \"rejected\", errors: v.errors, emails: [] };\n  const lead = v.lead;\n  if (isSpam(lead, cfg)) return { status: \"spam\", emails: [] };\n  const existing = store.leads[lead.email];\n  if (existing && now - existing.created < cfg.duplicateWindowDays * DAY) return { status: \"duplicate\", emails: [] };\n  const s = scoreLead(lead, cfg);\n  store.leads[lead.email] = { lead, created: now, temperature: s.temperature, score: s.score, sent: 0, replied: false };\n  const reply = draftFirstReply(lead, s.temperature, cfg);\n  const tag = s.temperature.toUpperCase();\n  const alert = {\n    kind: \"owner\", to: cfg.ownerEmail,\n    subject: `[${tag}] New lead: ${lead.name}${lead.company ? \" (\" + lead.company + \")\" : \"\"}`,\n    text: `Score ${s.score} (${s.temperature}).\\n${s.reasons.join(\"\\n\")}\\n\\nName: ${lead.name}\\nEmail: ${lead.email}\\nPhone: ${lead.phone || \"-\"}\\nBudget: ${lead.budget || \"-\"}\\nMessage: ${lead.message || \"-\"}`,\n  };\n  return { status: \"ok\", temperature: s.temperature, score: s.score, emails: [{ kind: \"customer\", to: lead.email, ...reply }, alert] };\n}\n\nfunction markReplied(store, email) {\n  const rec = (store.leads || {})[low(email)];\n  if (!rec) return false;\n  rec.replied = true;\n  return true;\n}\n\n// Run once a day. Returns the follow-up emails that are due and records them as sent.\nfunction dueFollowUps(store, nowISO, c) {\n  const cfg = c || CONFIG;\n  const now = new Date(nowISO).getTime();\n  const out = [];\n  for (const rec of Object.values((store && store.leads) || {})) {\n    if (rec.replied || rec.sent >= cfg.followUpDays.length) continue;\n    if (now - rec.created >= cfg.followUpDays[rec.sent] * DAY) {\n      rec.sent += 1;\n      out.push({ kind: \"followup\", to: rec.lead.email, ...draftFollowUp(rec.lead, rec.sent, cfg) });\n    }\n  }\n  return out;\n}\n\nif (typeof module !== \"undefined\") module.exports = { CONFIG, validateLead, isSpam, scoreLead, draftFirstReply, draftFollowUp, processLead, markReplied, dueFollowUps };\n\n// ---- n8n glue ----\nconst store = $getWorkflowStaticData('global');\nreturn dueFollowUps(store, new Date().toISOString()).map((e) => ({ json: e }));\n"
+      }
+    },
+    {
+      "id": "b2c3d4e5-0005-4000-8000-000000000005",
+      "name": "Send email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        520,
+        110
+      ],
+      "parameters": {
+        "fromEmail": "you@example.com",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "New lead (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Score and draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score and draft": {
+      "main": [
+        [
+          {
+            "node": "Send email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every morning": {
+      "main": [
+        [
+          {
+            "node": "Find due follow-ups",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find due follow-ups": {
+      "main": [
+        [
+          {
+            "node": "Send email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
